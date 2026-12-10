@@ -1,6 +1,6 @@
 import { p256 } from "@noble/curves/nist.js";
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js";
-import { authenticateRestorePasskey } from "./passkey.mjs";
+import { authenticateRestorePasskey } from "./threshold-restore-passkey.mjs";
 import { createThresholdDeviceProof, signThresholdDeliveryRequest, signThresholdRequest } from "./threshold-device.mjs";
 import { createThresholdReceiver, createThresholdReceiverWithPrf, openThresholdDelivery, useThresholdDelivery, useThresholdDeliveryWithPrf } from "./threshold-delivery.mjs";
 import { protectThresholdShare, protectThresholdShareWithPrf, startThresholdSession, unlockThresholdSession } from "./threshold-unlock.mjs";

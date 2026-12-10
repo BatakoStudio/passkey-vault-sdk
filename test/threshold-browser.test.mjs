@@ -132,3 +132,24 @@ test("registration uses creation PRF when available and otherwise requests verif
     create: async () => credential({ enabled: false }),
   }), /does not support/);
 });
+
+test("a restore assertion uses the server challenge but never returns local PRF output in its signed payload", async () => {
+  const { authenticateRestorePasskey } = await import("../src/threshold-restore-passkey.mjs");
+  const salt = new Uint8Array(32).fill(4), secret = new Uint8Array(32).fill(13);
+  const rawId = Uint8Array.of(1);
+  const signed = await authenticateRestorePasskey({
+    challenge: "AQI", allowCredentials: [{ type: "public-key", id: "AQ" }],
+  }, salt, { async get({ publicKey }) {
+    assert.deepEqual(publicKey.challenge, Uint8Array.of(1, 2));
+    assert.deepEqual(publicKey.allowCredentials[0].id, rawId);
+    assert.deepEqual(publicKey.extensions.prf.eval.first, salt);
+    assert.equal(publicKey.userVerification, "required");
+    return { rawId: rawId.buffer, id: "AQ", type: "public-key",
+      response: { clientDataJSON: rawId, authenticatorData: rawId, signature: rawId },
+      getClientExtensionResults: () => ({ prf: { results: { first: secret.buffer } } }),
+    };
+  } });
+  assert.deepEqual(signed.prf, secret);
+  assert.deepEqual(signed.assertion.clientExtensionResults, {});
+  assert.equal("prf" in signed.assertion, false);
+});
