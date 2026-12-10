@@ -109,6 +109,14 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
       await run(factory, "readwrite", table => table.add({ credentialId, protectedShare, privateKey, proofKey }, key));
       return { vaultId, deviceId, proofKey };
     },
+    async registerReceiver({ vaultId, deviceId, credentialId }, credentials) {
+      const key = keyFor(vaultId, deviceId);
+      const receiver = await createThresholdReceiver({ vaultId, deviceId, credentialId }, credentials);
+      const { privateKey, proofKey } = await createThresholdDeviceProof();
+      // Until approved, the browser contains no data-decryption share.
+      await run(factory, "readwrite", table => table.add({ credentialId, receiver, privateKey, proofKey, epoch: 0 }, key));
+      return { vaultId, deviceId, proofKey, deliveryKey: receiver.recipientPublic };
+    },
     async getDevice({ vaultId, deviceId }) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
       if (!row) return null;
@@ -203,6 +211,7 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
     async prepareUnlock({ vaultId, deviceId }) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
       if (!row) throw Error("Threshold device is not enrolled in this browser");
+      if (!row.protectedShare) throw Error("Threshold device is awaiting approval");
       return async credentials => {
         const session = await unlockThresholdSession({ vaultId, deviceId, credentialId: row.credentialId, epoch: row.epoch ?? 1 },
           row.protectedShare, credentials);

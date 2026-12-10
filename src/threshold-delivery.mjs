@@ -21,7 +21,7 @@ function devicePurpose({ vaultId, deviceId, credentialId }) {
   return JSON.stringify(["passkey-vault/threshold-receiver/v1", vaultId, deviceId, bytesToHex(credentialId)]);
 }
 function envelopeContext({ vaultId, deviceId, epoch, recipientPublic, newPublicShare }) {
-  if (!id(vaultId) || !id(deviceId) || !Number.isSafeInteger(epoch) || epoch < 2) throw Error("Invalid delivery context");
+  if (!id(vaultId) || !id(deviceId) || !Number.isSafeInteger(epoch) || epoch < 1) throw Error("Invalid delivery context");
   point(recipientPublic);
   point(newPublicShare);
   return encoder.encode(JSON.stringify([vaultId, deviceId, epoch, recipientPublic, newPublicShare]));
