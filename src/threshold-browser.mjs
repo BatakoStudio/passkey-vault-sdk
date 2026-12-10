@@ -60,7 +60,7 @@ async function run(factory, mode, operation) {
 // Stores only an encrypted device share, credential ID and a non-exportable
 // proof key. Never stores the PRF output, unwrapped share or decrypted records.
 export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
-  return {
+  const devices = {
     async enroll({ vaultId, deviceId, credentialId, share }, credentials) {
       const key = keyFor(vaultId, deviceId);
       const protectedShare = await protectThresholdShare({ vaultId, deviceId, credentialId }, share, credentials);
@@ -72,25 +72,31 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
       return row ? { vaultId, deviceId, proofKey: row.proofKey } : null;
     },
-    async unlock({ vaultId, deviceId }, credentials) {
+    async unlock(device, credentials) {
+      return (await devices.prepareUnlock(device))(credentials);
+    },
+    async prepareUnlock({ vaultId, deviceId }) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
       if (!row) throw Error("Threshold device is not enrolled in this browser");
-      const session = await unlockThresholdSession({ vaultId, deviceId, credentialId: row.credentialId },
-        row.protectedShare, credentials);
-      return {
-        open: session.open,
-        close: session.close,
-        async sign({ subject, recordId, enc }) {
-          session.assertOpen();
-          const request = await signThresholdRequest(row.privateKey, {
-            subject, vaultId, deviceId, recordId, enc, now: Math.floor(Date.now() / 1000),
-          });
-          session.assertOpen();
-          return request;
-        },
+      return async credentials => {
+        const session = await unlockThresholdSession({ vaultId, deviceId, credentialId: row.credentialId },
+          row.protectedShare, credentials);
+        return {
+          open: session.open,
+          close: session.close,
+          async sign({ subject, recordId, enc }) {
+            session.assertOpen();
+            const request = await signThresholdRequest(row.privateKey, {
+              subject, vaultId, deviceId, recordId, enc, now: Math.floor(Date.now() / 1000),
+            });
+            session.assertOpen();
+            return request;
+          },
+        };
       };
     },
   };
+  return devices;
 }
 
 // The application must reverse-proxy these paths on the same origin. Do not
@@ -113,10 +119,8 @@ export function createThresholdBrowserClient({ fetcher = globalThis.fetch, devic
         typeof result.canApprove !== "boolean") throw Error("Invalid threshold session");
     return { subject: result.subject, canApprove: result.canApprove };
   }
-  return {
-    identity,
-    async unlock(device, credentials) {
-      const session = await devices.unlock(device, credentials);
+  async function connect(openSession) {
+      const session = await openSession();
       try {
         const { subject } = await identity();
         return {
@@ -131,6 +135,13 @@ export function createThresholdBrowserClient({ fetcher = globalThis.fetch, devic
         session.close();
         throw error;
       }
+  }
+  return {
+    identity,
+    unlock: (device, credentials) => connect(() => devices.unlock(device, credentials)),
+    async prepareUnlock(device) {
+      const unlockLocal = await devices.prepareUnlock(device);
+      return credentials => connect(() => unlockLocal(credentials));
     },
   };
 }
