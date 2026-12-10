@@ -13,7 +13,7 @@ try {
     if (!files.some(({path}) => path === readme)) throw new Error("Missing from SDK tarball: " + readme);
   }
   for (const {path} of files) {
-    if (!/^(?:README(?:\.ja)?\.md|package\.json|LICENSE(?:\.md)?|src\/(?:[a-z]+|threshold-(?:browser|device|recovery|refresh|unlock))\.(?:mjs|d\.mts))$/.test(path)) {
+    if (!/^(?:README(?:\.ja)?\.md|package\.json|LICENSE(?:\.md)?|src\/(?:[a-z]+|threshold-(?:browser|delivery|device|recovery|refresh|unlock))\.(?:mjs|d\.mts))$/.test(path)) {
       throw new Error("Unexpected file in SDK tarball: " + path);
     }
   }
