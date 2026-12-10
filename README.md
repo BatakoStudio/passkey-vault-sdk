@@ -12,17 +12,13 @@ Node.js 22.16+とWeb Crypto対応ブラウザで使えます。パスキーの�
 - `registerPasskey` / `authenticatePasskey` / `readPasskeyPrf` は呼び出し側が適切な画面の操作から呼び出します。復号鍵・PRF結果・復旧キーをAPIに送らないでください。
 - `createRelayClient` はWorkerとの接続用。デプロイ先・データベース・画面に依存しません。
 
-## インストールと検証
-
-npmにはまだ公開していません。ローカル配布物で試す場合：
+## インストール
 
 ```sh
-npm test
-npm run check:pack
-npm pack
-# 別のアプリのディレクトリで実行
-npm install /path/to/batakostudio-passkey-vault-sdk-0.1.0.tgz
+npm install @batakostudio/passkey-vault-sdk
 ```
+
+## 使い方
 
 ```js
 import { createVaultVersion, encryptVaultRecord, decryptVaultRecord } from "@batakostudio/passkey-vault-sdk";
@@ -33,3 +29,19 @@ const value = await decryptVaultRecord(vault, "record:1", record);
 ```
 
 実運用では鍵や復号結果をログに出さないでください。鍵の受け渡しが必要なら [Passkey Vault Relay](https://github.com/BatakoStudio/passkey-vault-relay) を使います。
+
+## ソースから検証する
+
+SDKのリポジトリで実行します。
+
+```sh
+npm test
+npm run check:pack
+npm pack
+```
+
+生成した `.tgz` を別のアプリで試す場合は、そのアプリのディレクトリで実行します。
+
+```sh
+npm install /path/to/batakostudio-passkey-vault-sdk-0.1.0.tgz
+```
