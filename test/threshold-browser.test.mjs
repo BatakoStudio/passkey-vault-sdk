@@ -153,3 +153,67 @@ test("a restore assertion uses the server challenge but never returns local PRF 
   assert.deepEqual(signed.assertion.clientExtensionResults, {});
   assert.equal("prf" in signed.assertion, false);
 });
+
+test("same-passkey restore prepares a fresh browser proof and consumes one local assertion", async () => {
+  const device = { vaultId: "v", deviceId: "restored" };
+  let checks = 0, proof, saved, protector;
+  const rawId = Uint8Array.of(1), prf = new Uint8Array(32).fill(7), salt = "08".repeat(32);
+  const credentials = { async get(args) {
+    checks++;
+    assert.deepEqual(args.publicKey.challenge, Uint8Array.of(1, 2));
+    return { rawId: rawId.buffer, id: "AQ", type: "public-key",
+      response: { clientDataJSON: rawId, authenticatorData: rawId, signature: rawId },
+      getClientExtensionResults: () => ({ prf: { results: { first: prf.buffer } } }),
+    };
+  } };
+  const devices = {
+    getDevice: async () => null,
+    async saveRestoredReceiver(value) {
+      assert.deepEqual(value.credentialId, rawId);
+      assert.equal(value.proof.proofKey, proof);
+      assert.equal(value.proof.privateKey.extractable, false);
+      saved = value;
+    },
+    async prepareDelivery(target, subject) {
+      assert.deepEqual(target, device);
+      assert.equal(subject, "operator");
+      return {
+        request: async () => ({ signature: "one-time" }),
+        async applyAndUnlock(envelope, sender, inputCredentials, localPrf) {
+          assert.ok(saved);
+          assert.deepEqual(envelope, { epoch: 2 });
+          assert.equal(sender, "pinned");
+          assert.equal(inputCredentials, credentials);
+          assert.equal(localPrf[0], 7);
+          protector = localPrf;
+          return { close() {}, sign: async () => ({}), open: async () => "existing log" };
+        },
+      };
+    },
+  };
+  const client = createThresholdBrowserClient({ devices, fetcher: async (route, init) => {
+    const body = JSON.parse(init.body);
+    if (route.endsWith("/session")) return Response.json({ subject: "operator", canApprove: false, epoch: 2 });
+    if (route.endsWith("/options")) {
+      proof = body.nextProof;
+      assert.equal(body.credentialId, "AQ");
+      return Response.json({ ...device, salt, challengeId: "one", options: {
+        challenge: "AQI", allowCredentials: [{ type: "public-key", id: "AQ" }],
+      } });
+    }
+    if (route.endsWith("/finish")) {
+      assert.deepEqual(Object.keys(body), ["assertion", "challengeId"]);
+      assert.deepEqual(body.assertion.clientExtensionResults, {});
+      return Response.json({ ...device, proofKey: proof, receiver: { salt } });
+    }
+    if (route.endsWith("/delivery")) return Response.json({ epoch: 2 });
+    return Response.json({ contribution: "fixture" });
+  } });
+  const restore = await client.prepareBrowserRestore("AQ", "pinned");
+  assert.equal(checks, 0);
+  const result = await restore(credentials);
+  assert.equal(checks, 1);
+  assert.equal(await result.session.open("key", "row", { enc: "fixture" }), "existing log");
+  assert.equal(protector.every(value => value === 0), true);
+  result.session.close();
+});
