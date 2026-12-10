@@ -1,6 +1,7 @@
 import { p256 } from "@noble/curves/nist.js";
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js";
-import { createThresholdDeviceProof, signThresholdRequest } from "./threshold-device.mjs";
+import { createThresholdDeviceProof, signThresholdDeliveryRequest, signThresholdRequest } from "./threshold-device.mjs";
+import { createThresholdReceiver, openThresholdDelivery } from "./threshold-delivery.mjs";
 import { protectThresholdShare, unlockThresholdSession } from "./threshold-unlock.mjs";
 
 const store = "devices";
@@ -72,19 +73,59 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
     },
     async getDevice({ vaultId, deviceId }) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
-      return row ? { vaultId, deviceId, proofKey: row.proofKey } : null;
+      if (!row) return null;
+      const view = { vaultId, deviceId, proofKey: row.proofKey };
+      if (row.receiver) view.deliveryKey = row.receiver.recipientPublic;
+      return view;
+    },
+    async prepareReceiver({ vaultId, deviceId }) {
+      const key = keyFor(vaultId, deviceId);
+      const row = await run(factory, "readonly", table => table.get(key));
+      if (!row) throw Error("Threshold device is not enrolled in this browser");
+      if (row.receiver) return async () => ({ vaultId, deviceId, proofKey: row.proofKey,
+        deliveryKey: row.receiver.recipientPublic });
+      return async credentials => {
+        const receiver = await createThresholdReceiver({ vaultId, deviceId, credentialId: row.credentialId }, credentials);
+        const db = await openDatabase(factory);
+        try {
+          return await new Promise((resolve, reject) => {
+            const tx = db.transaction(store, "readwrite");
+            const table = tx.objectStore(store), read = table.get(key);
+            let deliveryKey;
+            tx.oncomplete = () => resolve({ vaultId, deviceId, proofKey: row.proofKey, deliveryKey });
+            tx.onabort = () => reject(tx.error ?? Error("Threshold device changed"));
+            read.onsuccess = () => {
+              const current = read.result;
+              if (!current || current.proofKey !== row.proofKey) { tx.abort(); return; }
+              deliveryKey = (current.receiver ?? receiver).recipientPublic;
+              if (!current.receiver) table.put({ ...current, receiver }, key);
+            };
+          });
+        } finally { db.close(); }
+      };
+    },
+    async prepareDelivery({ vaultId, deviceId }, subject) {
+      const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
+      if (!row?.receiver) throw Error("Threshold receiver is not enrolled in this browser");
+      return {
+        epoch: row.epoch ?? 1,
+        request: () => signThresholdDeliveryRequest(row.privateKey, { subject, vaultId, deviceId,
+          now: Math.floor(Date.now() / 1000) }),
+        unwrap: (envelope, pinnedSender, credentials) => openThresholdDelivery(
+          { vaultId, deviceId, credentialId: row.credentialId }, row.receiver, envelope, pinnedSender, credentials),
+      };
     },
     // Offline provisioning only. The caller must independently authenticate
     // the next public share and deliver the actual share to this device safely.
-    async prepareReplacement({ vaultId, deviceId, previousEpoch, newPublicShare }) {
+    async prepareReplacement({ vaultId, deviceId, previousEpoch, targetEpoch = previousEpoch + 1, newPublicShare }) {
       const key = keyFor(vaultId, deviceId);
       if (!Number.isSafeInteger(previousEpoch) || previousEpoch < 1 ||
-          !Number.isSafeInteger(previousEpoch + 1) ||
+          !Number.isSafeInteger(targetEpoch) || targetEpoch <= previousEpoch ||
           typeof newPublicShare !== "string" || !/^04[a-f0-9]{128}$/.test(newPublicShare)) {
         throw Error("Invalid threshold replacement");
       }
       p256.Point.fromBytes(hexToBytes(newPublicShare));
-      const nextEpoch = previousEpoch + 1;
+      const nextEpoch = targetEpoch;
       const row = await run(factory, "readonly", table => table.get(key));
       if (!row) throw Error("Threshold device is not enrolled in this browser");
       const alreadySaved = current => current?.epoch === nextEpoch && current.publicShare === newPublicShare;
@@ -189,6 +230,27 @@ export function createThresholdBrowserClient({ fetcher = globalThis.fetch, devic
   }
   return {
     identity,
+    async prepareUpdate(device, pinnedSender) {
+      const { subject } = await identity();
+      const receiver = await devices.prepareDelivery(device, subject);
+      const envelope = await request("delivery", await receiver.request());
+      if (!Number.isSafeInteger(envelope?.epoch) || envelope.epoch < 2) throw Error("Invalid threshold delivery");
+      if (envelope.epoch <= receiver.epoch) return null;
+      const save = await devices.prepareReplacement({ ...device, previousEpoch: receiver.epoch,
+        targetEpoch: envelope.epoch, newPublicShare: envelope.newPublicShare });
+      return {
+        epoch: envelope.epoch,
+        unwrap: async credentials => {
+          // The UI can trigger this second operation from its own button
+          // so Safari sees a fresh user gesture for the second PRF call.
+          let share = await receiver.unwrap(envelope, pinnedSender, credentials);
+          return async saveCredentials => {
+            if (!share) throw Error("Prepare the threshold update again");
+            try { return await save(share, saveCredentials); } finally { share = null; }
+          };
+        },
+      };
+    },
     unlock: (device, credentials) => connect(() => devices.unlock(device, credentials)),
     async prepareUnlock(device) {
       const unlockLocal = await devices.prepareUnlock(device);
