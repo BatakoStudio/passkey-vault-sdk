@@ -92,3 +92,45 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
     },
   };
 }
+
+// The application must reverse-proxy these paths on the same origin. Do not
+// follow redirects carrying a signed request, or persist a returned partial.
+export function createThresholdBrowserClient({ fetcher = globalThis.fetch, devices = createThresholdBrowserStore() } = {}) {
+  async function request(route, body) {
+    const reply = await fetcher("/api/threshold/" + route, {
+      method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store",
+      headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (!reply.ok) throw Object.assign(Error("Threshold request rejected"), { status: reply.status });
+    if (!/^application\/json(?:\s*;|$)/i.test(reply.headers.get("content-type") ?? "")) {
+      throw Error("Invalid threshold response");
+    }
+    return reply.json();
+  }
+  async function identity() {
+    const result = await request("session", {});
+    if (typeof result?.subject !== "string" || result.subject.length === 0 || result.subject.length > 256 ||
+        typeof result.canApprove !== "boolean") throw Error("Invalid threshold session");
+    return { subject: result.subject, canApprove: result.canApprove };
+  }
+  return {
+    identity,
+    async unlock(device, credentials) {
+      const session = await devices.unlock(device, credentials);
+      try {
+        const { subject } = await identity();
+        return {
+          close: session.close,
+          async open(publicKey, recordId, row) {
+            const signed = await session.sign({ subject, recordId, enc: row?.enc });
+            const reply = await request("contribute", signed);
+            return session.open(publicKey, recordId, row, reply?.contribution);
+          },
+        };
+      } catch (error) {
+        session.close();
+        throw error;
+      }
+    },
+  };
+}
