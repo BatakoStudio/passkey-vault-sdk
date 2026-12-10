@@ -58,17 +58,18 @@ export async function unlockThresholdSession(binding, saved, credentials) {
     clearTimeout(timer);
   }
   timer = setTimeout(close, duration);
+  function assertOpen() {
+    if (closed || performance.now() >= expires) {
+      close();
+      throw Error("Threshold session is locked");
+    }
+  }
   return {
+    assertOpen,
     async open(publicKey, recordId, row, contribution) {
-      if (closed || performance.now() >= expires) {
-        close();
-        throw Error("Threshold session is locked");
-      }
+      assertOpen();
       const value = await openThresholdRecord(publicKey, recordId, row, share, contribution);
-      if (closed || performance.now() >= expires) {
-        close();
-        throw Error("Threshold session is locked");
-      }
+      assertOpen();
       return value;
     },
     close,
