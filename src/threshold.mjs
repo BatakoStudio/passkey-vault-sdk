@@ -44,7 +44,8 @@ export function combineThresholdPublicShares(devicePublic, relayPublic) {
 }
 
 export function makeThresholdContribution(shareSecret, encapsulatedKey) {
-  const secret = parse(shareSecret, 32);
+  const secret = shareSecret instanceof Uint8Array && shareSecret.length === 32
+    ? Uint8Array.from(shareSecret) : parse(shareSecret, 32);
   try {
     return bytesToHex(p256.getSharedSecret(secret, point(encapsulatedKey).toBytes(false), false));
   } finally {

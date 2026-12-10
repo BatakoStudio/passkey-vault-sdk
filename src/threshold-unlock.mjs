@@ -1,0 +1,76 @@
+import { bytesToHex, hexToBytes } from "@noble/curves/utils.js";
+import { grant, unlock } from "./crypto.mjs";
+import { readPasskeyPrf } from "./passkey.mjs";
+import { openThresholdRecord } from "./threshold.mjs";
+
+const version = "threshold-device-share-v1";
+const duration = 5 * 60 * 1000;
+function context({ vaultId, deviceId, credentialId }) {
+  if (![vaultId, deviceId].every(id => typeof id === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(id)) ||
+      !(credentialId instanceof Uint8Array) || credentialId.length < 1 || credentialId.length > 1024) {
+    throw Error("Invalid threshold device");
+  }
+  return JSON.stringify([version, vaultId, deviceId, bytesToHex(credentialId)]);
+}
+
+export async function protectThresholdShare(binding, shareHex, credentials) {
+  const purpose = context(binding);
+  if (typeof shareHex !== "string" || !/^[a-f0-9]{64}$/.test(shareHex)) throw Error("Invalid threshold share");
+  const raw = hexToBytes(shareHex);
+  const salt = crypto.getRandomValues(new Uint8Array(32));
+  try {
+    const prf = new Uint8Array(await readPasskeyPrf({ id: binding.credentialId, salt }, credentials));
+    try {
+      return { version, salt: bytesToHex(salt), wrapped: await grant(raw, prf, purpose) };
+    } finally {
+      prf.fill(0);
+    }
+  } finally {
+    raw.fill(0);
+  }
+}
+
+export async function unlockThresholdSession(binding, saved, credentials) {
+  const purpose = context(binding);
+  if (saved?.version !== version || typeof saved.salt !== "string" || !/^[a-f0-9]{64}$/.test(saved.salt)) {
+    throw Error("Invalid protected threshold share");
+  }
+  const { wrapped } = saved;
+  if (!wrapped || ![["salt", 32], ["iv", 12], ["blob", 48]].every(([key, size]) =>
+    Array.isArray(wrapped[key]) && wrapped[key].length === size &&
+    wrapped[key].every(v => Number.isInteger(v) && v >= 0 && v < 256))) throw Error("Invalid protected threshold share");
+
+  const prf = new Uint8Array(await readPasskeyPrf(
+    { id: binding.credentialId, salt: hexToBytes(saved.salt) }, credentials));
+  let transient;
+  try {
+    transient = await unlock(wrapped, prf, purpose);
+  } finally {
+    prf.fill(0);
+  }
+  const share = Uint8Array.from(transient);
+  transient.fill(0);
+  const expires = performance.now() + duration;
+  let closed = false, timer;
+  function close() {
+    closed = true;
+    share.fill(0);
+    clearTimeout(timer);
+  }
+  timer = setTimeout(close, duration);
+  return {
+    async open(publicKey, recordId, row, contribution) {
+      if (closed || performance.now() >= expires) {
+        close();
+        throw Error("Threshold session is locked");
+      }
+      const value = await openThresholdRecord(publicKey, recordId, row, share, contribution);
+      if (closed || performance.now() >= expires) {
+        close();
+        throw Error("Threshold session is locked");
+      }
+      return value;
+    },
+    close,
+  };
+}
