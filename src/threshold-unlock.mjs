@@ -5,12 +5,15 @@ import { openThresholdRecord } from "./threshold.mjs";
 
 const version = "threshold-device-share-v1";
 const duration = 5 * 60 * 1000;
-function context({ vaultId, deviceId, credentialId }) {
+function context({ vaultId, deviceId, credentialId, epoch = 1 }) {
   if (![vaultId, deviceId].every(id => typeof id === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(id)) ||
+      !Number.isSafeInteger(epoch) || epoch < 1 ||
       !(credentialId instanceof Uint8Array) || credentialId.length < 1 || credentialId.length > 1024) {
     throw Error("Invalid threshold device");
   }
-  return JSON.stringify([version, vaultId, deviceId, bytesToHex(credentialId)]);
+  const fields = [version, vaultId, deviceId, bytesToHex(credentialId)];
+  if (epoch > 1) fields.push(epoch);
+  return JSON.stringify(fields);
 }
 
 export async function protectThresholdShare(binding, shareHex, credentials) {

@@ -1,3 +1,5 @@
+import { p256 } from "@noble/curves/nist.js";
+import { bytesToHex, hexToBytes } from "@noble/curves/utils.js";
 import { createThresholdDeviceProof, signThresholdRequest } from "./threshold-device.mjs";
 import { protectThresholdShare, unlockThresholdSession } from "./threshold-unlock.mjs";
 
@@ -72,6 +74,55 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
       return row ? { vaultId, deviceId, proofKey: row.proofKey } : null;
     },
+    // Offline provisioning only. The caller must independently authenticate
+    // the next public share and deliver the actual share to this device safely.
+    async prepareReplacement({ vaultId, deviceId, previousEpoch, newPublicShare }) {
+      const key = keyFor(vaultId, deviceId);
+      if (!Number.isSafeInteger(previousEpoch) || previousEpoch < 1 ||
+          !Number.isSafeInteger(previousEpoch + 1) ||
+          typeof newPublicShare !== "string" || !/^04[a-f0-9]{128}$/.test(newPublicShare)) {
+        throw Error("Invalid threshold replacement");
+      }
+      p256.Point.fromBytes(hexToBytes(newPublicShare));
+      const nextEpoch = previousEpoch + 1;
+      const row = await run(factory, "readonly", table => table.get(key));
+      if (!row) throw Error("Threshold device is not enrolled in this browser");
+      const alreadySaved = current => current?.epoch === nextEpoch && current.publicShare === newPublicShare;
+      if (alreadySaved(row)) return async () => ({ epoch: nextEpoch, changed: false });
+      if ((row.epoch ?? 1) !== previousEpoch) throw Error("Threshold generation changed");
+      return async (share, credentials) => {
+        if (typeof share !== "string" || !/^[a-f0-9]{64}$/.test(share)) throw Error("Invalid threshold share");
+        const raw = hexToBytes(share);
+        try {
+          if (bytesToHex(p256.getPublicKey(raw, false)) !== newPublicShare) throw Error("Threshold share mismatch");
+        } finally { raw.fill(0); }
+        const protectedShare = await protectThresholdShare({ vaultId, deviceId, credentialId: row.credentialId,
+          epoch: nextEpoch }, share, credentials);
+        const db = await openDatabase(factory);
+        try {
+          return await new Promise((resolve, reject) => {
+            const tx = db.transaction(store, "readwrite");
+            const table = tx.objectStore(store);
+            const check = table.get(key);
+            let result, conflict = false;
+            tx.oncomplete = () => resolve(result);
+            tx.onabort = () => reject(conflict ? Error("Threshold generation changed") :
+              tx.error ?? Error("Device storage transaction was aborted"));
+            check.onsuccess = () => {
+              const current = check.result;
+              if (alreadySaved(current)) { result = { epoch: nextEpoch, changed: false }; return; }
+              if (!current || current.proofKey !== row.proofKey || (current.epoch ?? 1) !== previousEpoch) {
+                conflict = true;
+                tx.abort();
+                return;
+              }
+              table.put({ ...current, protectedShare, epoch: nextEpoch, publicShare: newPublicShare }, key);
+              result = { epoch: nextEpoch, changed: true };
+            };
+          });
+        } finally { db.close(); }
+      };
+    },
     async unlock(device, credentials) {
       return (await devices.prepareUnlock(device))(credentials);
     },
@@ -79,7 +130,7 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
       if (!row) throw Error("Threshold device is not enrolled in this browser");
       return async credentials => {
-        const session = await unlockThresholdSession({ vaultId, deviceId, credentialId: row.credentialId },
+        const session = await unlockThresholdSession({ vaultId, deviceId, credentialId: row.credentialId, epoch: row.epoch ?? 1 },
           row.protectedShare, credentials);
         return {
           open: session.open,
@@ -87,7 +138,7 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
           async sign({ subject, recordId, enc }) {
             session.assertOpen();
             const request = await signThresholdRequest(row.privateKey, {
-              subject, vaultId, deviceId, recordId, enc, now: Math.floor(Date.now() / 1000),
+              subject, vaultId, deviceId, recordId, enc, epoch: row.epoch ?? 1, now: Math.floor(Date.now() / 1000),
             });
             session.assertOpen();
             return request;
