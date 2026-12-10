@@ -9,8 +9,11 @@ const sdk = fileURLToPath(new URL("../", import.meta.url));
 try {
   const [{filename, files}] = JSON.parse(execFileSync("npm",
     ["pack","--json","--offline","--pack-destination",scratch], {cwd:sdk, encoding:"utf8"}));
+  for (const readme of ["README.md", "README.ja.md"]) {
+    if (!files.some(({path}) => path === readme)) throw new Error("Missing from SDK tarball: " + readme);
+  }
   for (const {path} of files) {
-    if (!/^(?:README\.md|package\.json|LICENSE(?:\.md)?|src\/[a-z]+\.(?:mjs|d\.mts))$/.test(path)) {
+    if (!/^(?:README(?:\.ja)?\.md|package\.json|LICENSE(?:\.md)?|src\/[a-z]+\.(?:mjs|d\.mts))$/.test(path)) {
       throw new Error("Unexpected file in SDK tarball: " + path);
     }
   }
