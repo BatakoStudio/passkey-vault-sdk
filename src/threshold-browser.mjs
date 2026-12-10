@@ -1,7 +1,8 @@
 import { p256 } from "@noble/curves/nist.js";
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js";
+import { authenticateRestorePasskey } from "./passkey.mjs";
 import { createThresholdDeviceProof, signThresholdDeliveryRequest, signThresholdRequest } from "./threshold-device.mjs";
-import { createThresholdReceiver, createThresholdReceiverWithPrf, openThresholdDelivery, useThresholdDelivery } from "./threshold-delivery.mjs";
+import { createThresholdReceiver, createThresholdReceiverWithPrf, openThresholdDelivery, useThresholdDelivery, useThresholdDeliveryWithPrf } from "./threshold-delivery.mjs";
 import { protectThresholdShare, protectThresholdShareWithPrf, startThresholdSession, unlockThresholdSession } from "./threshold-unlock.mjs";
 
 const store = "devices";
@@ -140,6 +141,11 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
       if (!receiver) return { state: "needs-verification", credentialId };
       return { state: "ready", enrollment: await saveNewReceiver({ ...binding, credentialId }, receiver) };
     },
+    async saveRestoredReceiver({ vaultId, deviceId, credentialId, proof, receiver }) {
+      const key = keyFor(vaultId, deviceId);
+      await run(factory, "readwrite", table => table.add({ credentialId, receiver,
+        privateKey: proof.privateKey, proofKey: proof.proofKey, epoch: 0 }, key));
+    },
     async registerReceiver(binding, credentials) {
       keyFor(binding.vaultId, binding.deviceId);
       return saveNewReceiver(binding, await createThresholdReceiver(binding, credentials));
@@ -192,16 +198,18 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
           now: Math.floor(Date.now() / 1000) }),
         unwrap: (envelope, pinnedSender, credentials) => openThresholdDelivery(
           { vaultId, deviceId, credentialId: row.credentialId }, row.receiver, envelope, pinnedSender, credentials),
-        async applyAndUnlock(envelope, pinnedSender, credentials) {
+        async applyAndUnlock(envelope, pinnedSender, credentials, restorePrf) {
           const previous = row.epoch ?? 1, epoch = envelope?.epoch;
           if (!Number.isSafeInteger(epoch) || epoch <= previous) throw Error("Invalid threshold generation");
           const binding = { vaultId, deviceId, credentialId: row.credentialId };
-          return useThresholdDelivery(binding, row.receiver, envelope, pinnedSender, credentials,
-            async (raw, salt, prf) => {
-              const protectedShare = await protectThresholdShareWithPrf({ ...binding, epoch }, raw, salt, prf);
-              await commitReplacement(factory, key, row.proofKey, previous, epoch, envelope.newPublicShare, protectedShare);
-              return deviceSession(row, binding, epoch, startThresholdSession(raw));
-            });
+          const apply = async (raw, salt, prf) => {
+            const protectedShare = await protectThresholdShareWithPrf({ ...binding, epoch }, raw, salt, prf);
+            await commitReplacement(factory, key, row.proofKey, previous, epoch, envelope.newPublicShare, protectedShare);
+            return deviceSession(row, binding, epoch, startThresholdSession(raw));
+          };
+          return restorePrf
+            ? useThresholdDeliveryWithPrf(binding, row.receiver, envelope, pinnedSender, restorePrf, apply)
+            : useThresholdDelivery(binding, row.receiver, envelope, pinnedSender, credentials, apply);
         },
       };
     },
@@ -290,6 +298,27 @@ export function createThresholdBrowserClient({ fetcher = globalThis.fetch, devic
 
   return {
     identity,
+    async prepareBrowserRestore(credentialId, pinnedSender) {
+      const proof = await createThresholdDeviceProof();
+      const { subject } = await identity();
+      const options = await request("browser-restore/options", { credentialId, nextProof: proof.proofKey });
+      const device = { vaultId: options.vaultId, deviceId: options.deviceId };
+      if (await devices.getDevice(device)) throw Error("This browser already has a device registration");
+      return async credentials => {
+        const salt = hexToBytes(options.salt);
+        const auth = await authenticateRestorePasskey(options.options, salt, credentials);
+        try {
+          const restored = await request("browser-restore/finish", { assertion: auth.assertion, challengeId: options.challengeId });
+          if (restored?.vaultId !== device.vaultId || restored?.deviceId !== device.deviceId ||
+              restored?.proofKey !== proof.proofKey || restored?.receiver?.salt !== options.salt) throw Error("Restore response mismatch");
+          await devices.saveRestoredReceiver({ ...device, credentialId: new Uint8Array(auth.rawId),
+            proof, receiver: restored.receiver });
+          const receiver = await devices.prepareDelivery(device, subject);
+          const envelope = await request("delivery", await receiver.request());
+          return { ...device, session: attachSession(await receiver.applyAndUnlock(envelope, pinnedSender, credentials, auth.prf), subject) };
+        } finally { auth.prf.fill(0); }
+      };
+    },
     // Call before enabling the button. The returned function starts the one
     // WebAuthn ceremony directly from the button's user gesture.
     async prepareOpen(device, pinnedSender) {

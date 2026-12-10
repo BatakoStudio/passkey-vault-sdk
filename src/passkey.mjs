@@ -47,18 +47,33 @@ export async function registerPasskey(options, credentials = globalThis.navigato
   };
 }
 
-/** Make an assertion for server verification without sending PRF extension output. */
-export async function authenticatePasskey(options, credentials = globalThis.navigator?.credentials) {
+async function assertionResult(options, credentials, salt) {
   const c = await provider(credentials).get({ publicKey: {
-    ...options, challenge: from64(options.challenge), allowCredentials: descriptors(options.allowCredentials)
+    ...options, challenge: from64(options.challenge), allowCredentials: descriptors(options.allowCredentials),
+    ...(salt ? { extensions: { prf: { eval: { first: salt } } } } : {}),
   } });
   if (!c) throw Error("Passkey authentication interrupted");
   const r = c.response;
-  return {
-    rawId: c.rawId,
-    assertion: chooseFields(c, {
-      clientDataJSON: to64(r.clientDataJSON), authenticatorData: to64(r.authenticatorData),
-      signature: to64(r.signature), userHandle: r.userHandle ? to64(r.userHandle) : undefined
-    })
-  };
+  const assertion = chooseFields(c, {
+    clientDataJSON: to64(r.clientDataJSON), authenticatorData: to64(r.authenticatorData),
+    signature: to64(r.signature), userHandle: r.userHandle ? to64(r.userHandle) : undefined
+  });
+  if (!salt) return { rawId: c.rawId, assertion };
+  const value = c.getClientExtensionResults()?.prf?.results?.first;
+  if (!(value instanceof ArrayBuffer) || value.byteLength !== 32) throw Error("Missing restore PRF output");
+  return { rawId: c.rawId, assertion, prf: new Uint8Array(value) };
+}
+
+/** Make an assertion for server verification without sending PRF extension output. */
+export function authenticatePasskey(options, credentials = globalThis.navigator?.credentials) {
+  return assertionResult(options, credentials);
+}
+
+// Internal browser restoration: use the server's challenge while retaining
+// the PRF output locally. The caller sends only .assertion and wipes .prf.
+export function authenticateRestorePasskey(options, salt, credentials = globalThis.navigator?.credentials) {
+  if (!(salt instanceof Uint8Array) || salt.length !== 32 || !options?.allowCredentials?.length) {
+    throw Error("Invalid browser restore challenge");
+  }
+  return assertionResult(options, credentials, salt);
 }
