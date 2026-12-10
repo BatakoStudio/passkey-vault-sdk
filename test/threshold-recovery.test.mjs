@@ -18,3 +18,18 @@ test("offline backup restores only the device share for its original vault", asy
   assert.equal(await openThresholdRecord(pub, "old", oldRecord, recovered,
     makeThresholdContribution(relay.secret, oldRecord.enc)), "before recovery");
 });
+
+test("offline recovery accepts only the authenticated current generation", async () => {
+  const { backupThresholdGeneration, recoverThresholdGeneration } = await import("../src/threshold-recovery.mjs");
+  const { createThresholdShare } = await import("../src/threshold.mjs");
+  const key = crypto.getRandomValues(new Uint8Array(32)), vaultId = "fixture";
+  const old = createThresholdShare(), current = createThresholdShare();
+  const stale = await backupThresholdGeneration({ vaultId, epoch: 1 }, old.secret, key);
+  const fresh = await backupThresholdGeneration({ vaultId, epoch: 2 }, current.secret, key);
+  const expected = { vaultId, epoch: 2, publicShare: current.publicShare };
+  assert.equal(await recoverThresholdGeneration(expected, fresh, key), current.secret);
+  await assert.rejects(recoverThresholdGeneration(expected, stale, key), /active generation/);
+  await assert.rejects(recoverThresholdGeneration(expected, { ...stale, epoch: 2, publicShare: current.publicShare }, key));
+  await assert.rejects(recoverThresholdGeneration({ ...expected, vaultId: "other" }, fresh, key));
+  await assert.rejects(recoverThresholdGeneration(expected, fresh, new Uint8Array(32)));
+});
