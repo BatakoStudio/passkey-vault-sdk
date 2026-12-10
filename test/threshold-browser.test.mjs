@@ -58,3 +58,48 @@ test("failed or non-JSON identity closes the freshly unlocked key", async () => 
   }
   assert.equal(closed, 2);
 });
+
+test("a delivered generation may be downloaded again after an interrupted installation", async () => {
+  const device = { vaultId: "v", deviceId: "d" };
+  const envelope = { epoch: 4, newPublicShare: "fixture-point" };
+  const credentials = {};
+  let localEpoch = 1, downloads = 0, reads = 0, saves = 0;
+  const devices = {
+    async prepareDelivery(binding, subject) {
+      assert.deepEqual(binding, device);
+      assert.equal(subject, "operator");
+      return {
+        epoch: localEpoch,
+        request: async () => ({ nonce: ++downloads }),
+        unwrap: async (packet, sender, provider) => {
+          assert.deepEqual(packet, envelope);
+          assert.equal(sender, "pinned-sender");
+          assert.equal(provider, credentials);
+          reads++;
+          return "fixture-share";
+        },
+      };
+    },
+    async prepareReplacement(target) {
+      assert.deepEqual(target, { ...device, previousEpoch: 1, targetEpoch: 4, newPublicShare: "fixture-point" });
+      return async (share, provider) => {
+        assert.equal(share, "fixture-share");
+        assert.equal(provider, credentials);
+        saves++;
+        localEpoch = target.targetEpoch;
+        return { epoch: localEpoch, changed: true };
+      };
+    },
+  };
+  const client = createThresholdBrowserClient({ devices, fetcher: async url => Response.json(url.endsWith("/session")
+    ? { subject: "operator", canApprove: false } : envelope) });
+  const interrupted = await client.prepareUpdate(device, "pinned-sender");
+  await interrupted.unwrap(credentials); // Simulate closing the page before committing.
+  assert.equal(localEpoch, 1);
+  const resumed = await client.prepareUpdate(device, "pinned-sender");
+  const save = await resumed.unwrap(credentials);
+  assert.deepEqual(await save(credentials), { epoch: 4, changed: true });
+  await assert.rejects(save(credentials), /prepare the threshold update/i);
+  assert.equal(await client.prepareUpdate(device, "pinned-sender"), null);
+  assert.deepEqual({ downloads, reads, saves }, { downloads: 3, reads: 2, saves: 1 });
+});
