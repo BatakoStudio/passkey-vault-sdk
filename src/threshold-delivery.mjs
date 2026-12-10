@@ -27,6 +27,24 @@ function envelopeContext({ vaultId, deviceId, epoch, recipientPublic, newPublicS
   return encoder.encode(JSON.stringify([vaultId, deviceId, epoch, recipientPublic, newPublicShare]));
 }
 const bytes = buffer => new Uint8Array(buffer);
+const base64url = value => btoa(String.fromCharCode(...value)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+
+async function importThresholdReceiverKey(raw, expectedPublic) {
+  const publicBytes = p256.getPublicKey(raw, false);
+  if (bytesToHex(publicBytes) !== expectedPublic) throw Error("Invalid local receiver key");
+  // The HPKE library's scalar-only PKCS#8 import leaves out the public point,
+  // which WebKit rejects. A complete EC JWK works with the same stored bytes.
+  const alg = { name: "ECDH", namedCurve: "P-256" };
+  const privateKey = await crypto.subtle.importKey("jwk", {
+    kty: "EC", crv: "P-256", d: base64url(raw),
+    x: base64url(publicBytes.subarray(1, 33)), y: base64url(publicBytes.subarray(33)),
+    ext: false, key_ops: ["deriveBits"],
+  }, alg, false, ["deriveBits"]);
+  // Give HPKE the pair so it does not have to export the private key to
+  // discover the public point.
+  const publicKey = await suite.kem.deserializePublicKey(publicBytes);
+  return { privateKey, publicKey };
+}
 
 export async function createThresholdDeliverySender() {
   const keyPair = await suite.kem.generateKeyPair();
@@ -71,7 +89,7 @@ export async function openThresholdDelivery(binding, receiver, envelope, pinnedS
   try {
     unpacked = await unlock(receiver.wrapped, prf, purpose);
     raw = Uint8Array.from(unpacked);
-    const recipientKey = await suite.kem.deserializePrivateKey(raw);
+    const recipientKey = await importThresholdReceiverKey(raw, receiver.recipientPublic);
     const senderPublicKey = await suite.kem.deserializePublicKey(sender);
     plaintext = bytes(await suite.open({ recipientKey, senderPublicKey, enc, info }, hexToBytes(envelope.ct), aad));
     if (plaintext.length !== 32 || bytesToHex(p256.getPublicKey(plaintext, false)) !== envelope.newPublicShare) {
