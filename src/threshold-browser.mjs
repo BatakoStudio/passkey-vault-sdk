@@ -1,5 +1,6 @@
 import { p256 } from "@noble/curves/nist.js";
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js";
+import { registerPasskey } from "./passkey.mjs";
 import { authenticateRestorePasskey } from "./threshold-restore-passkey.mjs";
 import { createThresholdDeviceProof, signThresholdDeliveryRequest, signThresholdRequest } from "./threshold-device.mjs";
 import { createThresholdReceiver, createThresholdReceiverWithPrf, openThresholdDelivery, useThresholdDelivery, useThresholdDeliveryWithPrf } from "./threshold-delivery.mjs";
@@ -120,12 +121,14 @@ async function commitReplacement(factory, key, proofKey, previous, epoch, public
 // Stores only an encrypted device share, credential ID and a non-exportable
 // proof key. Never stores the PRF output, unwrapped share or decrypted records.
 export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
-  async function saveNewReceiver({ vaultId, deviceId, credentialId }, receiver) {
+  async function saveNewReceiver({ vaultId, deviceId, credentialId }, receiver, restoreSetup = null,
+      proof = null) {
     const key = keyFor(vaultId, deviceId);
-    const { privateKey, proofKey } = await createThresholdDeviceProof();
+    const { privateKey, proofKey } = proof ?? await createThresholdDeviceProof();
     // Until approved, the browser contains no data-decryption share.
-    await run(factory, "readwrite", table => table.add({ credentialId, receiver, privateKey, proofKey, epoch: 0 }, key));
-    return { vaultId, deviceId, proofKey, deliveryKey: receiver.recipientPublic };
+    await run(factory, "readwrite", table => table.add({ credentialId, receiver, privateKey, proofKey, epoch: 0,
+      restoreSetup }, key));
+    return { vaultId, deviceId, proofKey, deliveryKey: receiver.recipientPublic, ...(restoreSetup ? { restoreSetup } : {}) };
   }
 
   const devices = {
@@ -135,6 +138,39 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
       const { privateKey, proofKey } = await createThresholdDeviceProof();
       await run(factory, "readwrite", table => table.add({ credentialId, protectedShare, privateKey, proofKey }, key));
       return { vaultId, deviceId, proofKey };
+    },
+    // Prepare server options before the button so that WebAuthn starts under
+    // a real user gesture. Only the assertion/attestation and encrypted receiver
+    // are returned for the trusted approver; raw PRF output stays here.
+    async prepareVerifiedRegistration(binding, fetchOptions) {
+      keyFor(binding.vaultId, binding.deviceId);
+      const proof = await createThresholdDeviceProof();
+      const { challengeId, options } = await fetchOptions({ ...binding, proofKey: proof.proofKey });
+      const salt = crypto.getRandomValues(new Uint8Array(32));
+      return async (credentials = globalThis.navigator?.credentials) => {
+        let prf;
+        try {
+          const { rawId, registration } = await registerPasskey(options, {
+            async create({ publicKey }) {
+              const created = await credentials.create({ publicKey: { ...publicKey,
+                extensions: { prf: { eval: { first: salt } } } } });
+              const extension = created?.getClientExtensionResults()?.prf;
+              if (extension?.enabled !== true) throw Error("This credential does not support local passkey PRF");
+              if (extension.results?.first) {
+                if (!(extension.results.first instanceof ArrayBuffer)) throw Error("Invalid passkey PRF result");
+                prf = new Uint8Array(extension.results.first);
+              }
+              return created;
+            },
+          });
+          const enrolled = { ...binding, credentialId: new Uint8Array(rawId) };
+          const finish = receiver => saveNewReceiver(enrolled, receiver, { challengeId, registration, receiver }, proof);
+          if (prf) return { state: "ready", enrollment: await finish(
+            await createThresholdReceiverWithPrf(enrolled, salt, prf)) };
+          return { state: "needs-verification", finish: async provider =>
+            finish(await createThresholdReceiver(enrolled, provider)) };
+        } finally { prf?.fill(0); }
+      };
     },
     async beginRegistration(binding, credentials) {
       const { credentialId, receiver } = await beginThresholdPasskeyRegistration(binding, credentials);
@@ -155,6 +191,7 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
       if (!row) return null;
       const view = { vaultId, deviceId, proofKey: row.proofKey };
       if (row.receiver) view.deliveryKey = row.receiver.recipientPublic;
+      if (row.restoreSetup) view.restoreSetup = row.restoreSetup;
       return view;
     },
     async prepareReceiver({ vaultId, deviceId }) {
