@@ -1,8 +1,8 @@
 import { p256 } from "@noble/curves/nist.js";
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js";
 import { createThresholdDeviceProof, signThresholdDeliveryRequest, signThresholdRequest } from "./threshold-device.mjs";
-import { createThresholdReceiver, openThresholdDelivery } from "./threshold-delivery.mjs";
-import { protectThresholdShare, unlockThresholdSession } from "./threshold-unlock.mjs";
+import { createThresholdReceiver, openThresholdDelivery, useThresholdDelivery } from "./threshold-delivery.mjs";
+import { protectThresholdShare, protectThresholdShareWithPrf, startThresholdSession, unlockThresholdSession } from "./threshold-unlock.mjs";
 
 const store = "devices";
 const id = value => typeof value === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(value);
@@ -60,6 +60,44 @@ async function run(factory, mode, operation) {
   }
 }
 
+function deviceSession(row, { vaultId, deviceId }, epoch, session) {
+  return {
+    open: session.open, close: session.close,
+    async sign({ subject, recordId, enc }) {
+      session.assertOpen();
+      const signed = await signThresholdRequest(row.privateKey, { subject, vaultId, deviceId, recordId, enc,
+        epoch, now: Math.floor(Date.now() / 1000) });
+      session.assertOpen();
+      return signed;
+    },
+  };
+}
+
+async function commitReplacement(factory, key, proofKey, previous, epoch, publicShare, protectedShare) {
+  const db = await openDatabase(factory);
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(store, "readwrite");
+      const table = tx.objectStore(store), read = table.get(key);
+      let result, conflict = false;
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = () => reject(conflict ? Error("Threshold generation changed") :
+        tx.error ?? Error("Device storage transaction was aborted"));
+      read.onsuccess = () => {
+        const current = read.result;
+        if (!current || current.proofKey !== proofKey) { conflict = true; tx.abort(); return; }
+        if (current.epoch === epoch && current.publicShare === publicShare) {
+          result = { epoch, changed: false };
+          return;
+        }
+        if ((current.epoch ?? 1) !== previous) { conflict = true; tx.abort(); return; }
+        table.put({ ...current, protectedShare, epoch, publicShare }, key);
+        result = { epoch, changed: true };
+      };
+    });
+  } finally { db.close(); }
+}
+
 // Stores only an encrypted device share, credential ID and a non-exportable
 // proof key. Never stores the PRF output, unwrapped share or decrypted records.
 export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
@@ -104,8 +142,14 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
         } finally { db.close(); }
       };
     },
-    async prepareDelivery({ vaultId, deviceId }, subject) {
+    async deviceEpoch({ vaultId, deviceId }) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
+      if (!row) throw Error("Threshold device is not enrolled in this browser");
+      return row.epoch ?? 1;
+    },
+    async prepareDelivery({ vaultId, deviceId }, subject) {
+      const key = keyFor(vaultId, deviceId);
+      const row = await run(factory, "readonly", table => table.get(key));
       if (!row?.receiver) throw Error("Threshold receiver is not enrolled in this browser");
       return {
         epoch: row.epoch ?? 1,
@@ -113,6 +157,17 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
           now: Math.floor(Date.now() / 1000) }),
         unwrap: (envelope, pinnedSender, credentials) => openThresholdDelivery(
           { vaultId, deviceId, credentialId: row.credentialId }, row.receiver, envelope, pinnedSender, credentials),
+        async applyAndUnlock(envelope, pinnedSender, credentials) {
+          const previous = row.epoch ?? 1, epoch = envelope?.epoch;
+          if (!Number.isSafeInteger(epoch) || epoch <= previous) throw Error("Invalid threshold generation");
+          const binding = { vaultId, deviceId, credentialId: row.credentialId };
+          return useThresholdDelivery(binding, row.receiver, envelope, pinnedSender, credentials,
+            async (raw, salt, prf) => {
+              const protectedShare = await protectThresholdShareWithPrf({ ...binding, epoch }, raw, salt, prf);
+              await commitReplacement(factory, key, row.proofKey, previous, epoch, envelope.newPublicShare, protectedShare);
+              return deviceSession(row, binding, epoch, startThresholdSession(raw));
+            });
+        },
       };
     },
     // Offline provisioning only. The caller must independently authenticate
@@ -139,29 +194,7 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
         } finally { raw.fill(0); }
         const protectedShare = await protectThresholdShare({ vaultId, deviceId, credentialId: row.credentialId,
           epoch: nextEpoch }, share, credentials);
-        const db = await openDatabase(factory);
-        try {
-          return await new Promise((resolve, reject) => {
-            const tx = db.transaction(store, "readwrite");
-            const table = tx.objectStore(store);
-            const check = table.get(key);
-            let result, conflict = false;
-            tx.oncomplete = () => resolve(result);
-            tx.onabort = () => reject(conflict ? Error("Threshold generation changed") :
-              tx.error ?? Error("Device storage transaction was aborted"));
-            check.onsuccess = () => {
-              const current = check.result;
-              if (alreadySaved(current)) { result = { epoch: nextEpoch, changed: false }; return; }
-              if (!current || current.proofKey !== row.proofKey || (current.epoch ?? 1) !== previousEpoch) {
-                conflict = true;
-                tx.abort();
-                return;
-              }
-              table.put({ ...current, protectedShare, epoch: nextEpoch, publicShare: newPublicShare }, key);
-              result = { epoch: nextEpoch, changed: true };
-            };
-          });
-        } finally { db.close(); }
+        return commitReplacement(factory, key, row.proofKey, previousEpoch, nextEpoch, newPublicShare, protectedShare);
       };
     },
     async unlock(device, credentials) {
@@ -173,18 +206,7 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
       return async credentials => {
         const session = await unlockThresholdSession({ vaultId, deviceId, credentialId: row.credentialId, epoch: row.epoch ?? 1 },
           row.protectedShare, credentials);
-        return {
-          open: session.open,
-          close: session.close,
-          async sign({ subject, recordId, enc }) {
-            session.assertOpen();
-            const request = await signThresholdRequest(row.privateKey, {
-              subject, vaultId, deviceId, recordId, enc, epoch: row.epoch ?? 1, now: Math.floor(Date.now() / 1000),
-            });
-            session.assertOpen();
-            return request;
-          },
-        };
+        return deviceSession(row, { vaultId, deviceId }, row.epoch ?? 1, session);
       };
     },
   };
@@ -209,27 +231,43 @@ export function createThresholdBrowserClient({ fetcher = globalThis.fetch, devic
     const result = await request("session", {});
     if (typeof result?.subject !== "string" || result.subject.length === 0 || result.subject.length > 256 ||
         typeof result.canApprove !== "boolean") throw Error("Invalid threshold session");
-    return { subject: result.subject, canApprove: result.canApprove };
+    if (result.epoch !== undefined && (!Number.isSafeInteger(result.epoch) || result.epoch < 1)) {
+      throw Error("Invalid threshold generation");
+    }
+    return { subject: result.subject, canApprove: result.canApprove, ...(result.epoch === undefined ? {} : { epoch: result.epoch }) };
+  }
+  function attachSession(session, subject) {
+    return {
+      close: session.close,
+      async open(publicKey, recordId, row) {
+        const signed = await session.sign({ subject, recordId, enc: row?.enc });
+        const reply = await request("contribute", signed);
+        return session.open(publicKey, recordId, row, reply?.contribution);
+      },
+    };
   }
   async function connect(openSession) {
-      const session = await openSession();
-      try {
-        const { subject } = await identity();
-        return {
-          close: session.close,
-          async open(publicKey, recordId, row) {
-            const signed = await session.sign({ subject, recordId, enc: row?.enc });
-            const reply = await request("contribute", signed);
-            return session.open(publicKey, recordId, row, reply?.contribution);
-          },
-        };
-      } catch (error) {
-        session.close();
-        throw error;
-      }
+    const session = await openSession();
+    try { return attachSession(session, (await identity()).subject); }
+    catch (error) { session.close(); throw error; }
   }
+
   return {
     identity,
+    // Call before enabling the button. The returned function starts the one
+    // WebAuthn ceremony directly from the button's user gesture.
+    async prepareOpen(device, pinnedSender) {
+      const [{ subject, epoch }, localEpoch] = await Promise.all([identity(), devices.deviceEpoch(device)]);
+      if (epoch === undefined || epoch < localEpoch) throw Error("Invalid threshold generation");
+      if (epoch === localEpoch) {
+        const local = await devices.prepareUnlock(device);
+        return async credentials => attachSession(await local(credentials), subject);
+      }
+      const receiver = await devices.prepareDelivery(device, subject);
+      const envelope = await request("delivery", await receiver.request());
+      if (envelope?.epoch !== epoch) throw Error("Threshold generation changed; reopen the record");
+      return async credentials => attachSession(await receiver.applyAndUnlock(envelope, pinnedSender, credentials), subject);
+    },
     async prepareUpdate(device, pinnedSender) {
       const { subject } = await identity();
       const receiver = await devices.prepareDelivery(device, subject);

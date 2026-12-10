@@ -77,14 +77,21 @@ export async function sealThresholdDelivery({ vaultId, deviceId, epoch, recipien
   } finally { raw.fill(0); }
 }
 
-export async function openThresholdDelivery(binding, receiver, envelope, pinnedSender, credentials) {
+export function openThresholdDelivery(binding, receiver, envelope, pinnedSender, credentials) {
+  return useThresholdDelivery(binding, receiver, envelope, pinnedSender, credentials, raw => bytesToHex(raw));
+}
+
+// Internal callback must finish the local operation before these buffers are
+// wiped. Neither the PRF nor the unwrapped share is sent to the Relay.
+export async function useThresholdDelivery(binding, receiver, envelope, pinnedSender, credentials, consume) {
   const purpose = devicePurpose(binding);
   if (envelope?.vaultId !== binding.vaultId || envelope?.deviceId !== binding.deviceId ||
       envelope?.recipientPublic !== receiver?.recipientPublic || !hex(receiver?.salt, 32) ||
       !hex(envelope?.ct, 48)) throw Error("Invalid recipient delivery");
   const aad = envelopeContext(envelope);
   const enc = point(envelope.enc), sender = point(pinnedSender);
-  const prf = bytes(await readPasskeyPrf({ id: binding.credentialId, salt: hexToBytes(receiver.salt) }, credentials));
+  const salt = hexToBytes(receiver.salt);
+  const prf = bytes(await readPasskeyPrf({ id: binding.credentialId, salt }, credentials));
   let unpacked, raw, plaintext;
   try {
     unpacked = await unlock(receiver.wrapped, prf, purpose);
@@ -95,6 +102,6 @@ export async function openThresholdDelivery(binding, receiver, envelope, pinnedS
     if (plaintext.length !== 32 || bytesToHex(p256.getPublicKey(plaintext, false)) !== envelope.newPublicShare) {
       throw Error("Delivered public share mismatch");
     }
-    return bytesToHex(plaintext);
+    return await consume(plaintext, salt, prf);
   } finally { prf.fill(0); unpacked?.fill(0); raw?.fill(0); plaintext?.fill(0); }
 }

@@ -33,6 +33,16 @@ export async function protectThresholdShare(binding, shareHex, credentials) {
   }
 }
 
+// The receiver wrapper and the vault share wrapper use disjoint HKDF
+// purposes and independent AEAD salts, even on the same WebAuthn PRF output.
+export async function protectThresholdShareWithPrf(binding, raw, salt, prf) {
+  const purpose = context(binding);
+  if (!(raw instanceof Uint8Array) || raw.length !== 32 ||
+      !(salt instanceof Uint8Array) || salt.length !== 32 ||
+      !(prf instanceof Uint8Array) || prf.length !== 32) throw Error("Invalid threshold key material");
+  return { version, salt: bytesToHex(salt), wrapped: await grant(raw, prf, purpose) };
+}
+
 export async function unlockThresholdSession(binding, saved, credentials) {
   const purpose = context(binding);
   if (saved?.version !== version || typeof saved.salt !== "string" || !/^[a-f0-9]{64}$/.test(saved.salt)) {
@@ -51,8 +61,13 @@ export async function unlockThresholdSession(binding, saved, credentials) {
   } finally {
     prf.fill(0);
   }
-  const share = Uint8Array.from(transient);
-  transient.fill(0);
+  try { return startThresholdSession(transient); }
+  finally { transient.fill(0); }
+}
+
+export function startThresholdSession(raw) {
+  if (!raw || raw.length !== 32) throw Error("Invalid threshold session material");
+  const share = Uint8Array.from(raw);
   const expires = performance.now() + duration;
   let closed = false, timer;
   function close() {
