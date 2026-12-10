@@ -1,7 +1,7 @@
 import { p256 } from "@noble/curves/nist.js";
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js";
 import { createThresholdDeviceProof, signThresholdDeliveryRequest, signThresholdRequest } from "./threshold-device.mjs";
-import { createThresholdReceiver, openThresholdDelivery, useThresholdDelivery } from "./threshold-delivery.mjs";
+import { createThresholdReceiver, createThresholdReceiverWithPrf, openThresholdDelivery, useThresholdDelivery } from "./threshold-delivery.mjs";
 import { protectThresholdShare, protectThresholdShareWithPrf, startThresholdSession, unlockThresholdSession } from "./threshold-unlock.mjs";
 
 const store = "devices";
@@ -13,7 +13,7 @@ const keyFor = (vaultId, deviceId) => {
 
 // For local key protection only. This credential is not an Access identity
 // or proof of authorization to register the device on the Relay.
-export async function createThresholdPasskey({ deviceId, label }, credentials = globalThis.navigator?.credentials) {
+async function newLocalPasskey({ deviceId, label }, credentials, salt) {
   if (!id(deviceId) || typeof label !== "string" || !label || label.length > 80 || !credentials) {
     throw Error("Invalid threshold passkey registration");
   }
@@ -23,13 +23,31 @@ export async function createThresholdPasskey({ deviceId, label }, credentials = 
     user: { id: crypto.getRandomValues(new Uint8Array(32)), name: deviceId, displayName: label },
     pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
     authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
-    timeout: 60_000, attestation: "none", extensions: { prf: {} },
+    timeout: 60_000, attestation: "none", extensions: { prf: salt ? { eval: { first: salt } } : {} },
   } });
-  if (credential?.getClientExtensionResults()?.prf?.enabled !== true ||
+  const extension = credential?.getClientExtensionResults()?.prf;
+  if (extension?.enabled !== true ||
       !(credential.rawId instanceof ArrayBuffer) || credential.rawId.byteLength < 1 || credential.rawId.byteLength > 1024) {
     throw Error("This credential does not support local passkey PRF");
   }
-  return new Uint8Array(credential.rawId);
+  return { credentialId: new Uint8Array(credential.rawId), initialResult: salt ? extension.results?.first : undefined };
+}
+
+export async function createThresholdPasskey(device, credentials = globalThis.navigator?.credentials) {
+  return (await newLocalPasskey(device, credentials)).credentialId;
+}
+
+export async function beginThresholdPasskeyRegistration(binding, credentials = globalThis.navigator?.credentials) {
+  keyFor(binding.vaultId, binding.deviceId);
+  const salt = crypto.getRandomValues(new Uint8Array(32));
+  const { credentialId, initialResult } = await newLocalPasskey(binding, credentials, salt);
+  if (initialResult === undefined) return { credentialId, receiver: null };
+  if (!(initialResult instanceof ArrayBuffer)) throw Error("Invalid passkey registration PRF");
+  const prf = new Uint8Array(initialResult);
+  try {
+    if (prf.length !== 32) throw Error("Invalid passkey registration PRF");
+    return { credentialId, receiver: await createThresholdReceiverWithPrf({ ...binding, credentialId }, salt, prf) };
+  } finally { prf.fill(0); }
 }
 
 function openDatabase(factory) {
@@ -101,6 +119,14 @@ async function commitReplacement(factory, key, proofKey, previous, epoch, public
 // Stores only an encrypted device share, credential ID and a non-exportable
 // proof key. Never stores the PRF output, unwrapped share or decrypted records.
 export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
+  async function saveNewReceiver({ vaultId, deviceId, credentialId }, receiver) {
+    const key = keyFor(vaultId, deviceId);
+    const { privateKey, proofKey } = await createThresholdDeviceProof();
+    // Until approved, the browser contains no data-decryption share.
+    await run(factory, "readwrite", table => table.add({ credentialId, receiver, privateKey, proofKey, epoch: 0 }, key));
+    return { vaultId, deviceId, proofKey, deliveryKey: receiver.recipientPublic };
+  }
+
   const devices = {
     async enroll({ vaultId, deviceId, credentialId, share }, credentials) {
       const key = keyFor(vaultId, deviceId);
@@ -109,13 +135,14 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
       await run(factory, "readwrite", table => table.add({ credentialId, protectedShare, privateKey, proofKey }, key));
       return { vaultId, deviceId, proofKey };
     },
-    async registerReceiver({ vaultId, deviceId, credentialId }, credentials) {
-      const key = keyFor(vaultId, deviceId);
-      const receiver = await createThresholdReceiver({ vaultId, deviceId, credentialId }, credentials);
-      const { privateKey, proofKey } = await createThresholdDeviceProof();
-      // Until approved, the browser contains no data-decryption share.
-      await run(factory, "readwrite", table => table.add({ credentialId, receiver, privateKey, proofKey, epoch: 0 }, key));
-      return { vaultId, deviceId, proofKey, deliveryKey: receiver.recipientPublic };
+    async beginRegistration(binding, credentials) {
+      const { credentialId, receiver } = await beginThresholdPasskeyRegistration(binding, credentials);
+      if (!receiver) return { state: "needs-verification", credentialId };
+      return { state: "ready", enrollment: await saveNewReceiver({ ...binding, credentialId }, receiver) };
+    },
+    async registerReceiver(binding, credentials) {
+      keyFor(binding.vaultId, binding.deviceId);
+      return saveNewReceiver(binding, await createThresholdReceiver(binding, credentials));
     },
     async getDevice({ vaultId, deviceId }) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));

@@ -103,3 +103,32 @@ test("a delivered generation may be downloaded again after an interrupted instal
   assert.equal(await client.prepareUpdate(device, "pinned-sender"), null);
   assert.deepEqual({ downloads, reads, saves }, { downloads: 3, reads: 2, saves: 1 });
 });
+
+test("registration uses creation PRF when available and otherwise requests verification with the same credential", async () => {
+  const { beginThresholdPasskeyRegistration } = await import("../src/threshold-browser.mjs");
+  const binding = { vaultId: "v", deviceId: "d", label: "Test" };
+  const id = new Uint8Array([7, 8, 9]);
+  const raw = new Uint8Array(32).fill(6);
+  const credential = ext => ({ rawId: id.buffer, getClientExtensionResults: () => ({ prf: ext }) });
+  let salt;
+  const ready = await beginThresholdPasskeyRegistration(binding, {
+    async create({ publicKey }) {
+      salt = publicKey.extensions.prf.eval.first;
+      assert.equal(salt.length, 32);
+      return credential({ enabled: true, results: { first: raw.buffer } });
+    },
+    get() { assert.fail("a second verification is not needed"); },
+  });
+  assert.deepEqual(ready.credentialId, id);
+  assert.match(ready.receiver.recipientPublic, /^04[a-f0-9]{128}$/);
+  assert.equal(ready.receiver.salt, Buffer.from(salt).toString("hex"));
+  assert.equal(raw.every(b => b === 0), true);
+  const fallback = await beginThresholdPasskeyRegistration(binding, {
+    create: async () => credential({ enabled: true }),
+    get() { assert.fail("fallback must follow its own user gesture"); },
+  });
+  assert.deepEqual(fallback, { credentialId: id, receiver: null });
+  await assert.rejects(beginThresholdPasskeyRegistration(binding, {
+    create: async () => credential({ enabled: false }),
+  }), /does not support/);
+});

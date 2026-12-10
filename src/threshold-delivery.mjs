@@ -52,17 +52,25 @@ export async function createThresholdDeliverySender() {
 }
 
 export async function createThresholdReceiver(binding, credentials) {
-  const purpose = devicePurpose(binding);
   const salt = crypto.getRandomValues(new Uint8Array(32));
+  devicePurpose(binding);
   // Begin the WebAuthn ceremony before the first unrelated async operation.
   const prf = bytes(await readPasskeyPrf({ id: binding.credentialId, salt }, credentials));
+  try { return await createThresholdReceiverWithPrf(binding, salt, prf); }
+  finally { prf.fill(0); }
+}
+
+export async function createThresholdReceiverWithPrf(binding, salt, prf) {
+  const purpose = devicePurpose(binding);
+  if (!(salt instanceof Uint8Array) || salt.length !== 32 ||
+      !(prf instanceof Uint8Array) || prf.length !== 32) throw Error("Invalid threshold receiver PRF");
   let raw;
   try {
     const pair = await suite.kem.generateKeyPair();
     raw = bytes(await suite.kem.serializePrivateKey(pair.privateKey));
     const recipientPublic = bytesToHex(bytes(await suite.kem.serializePublicKey(pair.publicKey)));
     return { recipientPublic, salt: bytesToHex(salt), wrapped: await grant(raw, prf, purpose) };
-  } finally { prf.fill(0); raw?.fill(0); }
+  } finally { raw?.fill(0); }
 }
 
 export async function sealThresholdDelivery({ vaultId, deviceId, epoch, recipientPublic }, share, senderKey) {
