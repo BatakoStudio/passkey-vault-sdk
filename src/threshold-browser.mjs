@@ -1,3 +1,4 @@
+import { prepareThresholdDeviceShare } from "./threshold-share-device.mjs";
 import { p256 } from "@noble/curves/nist.js";
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js";
 import { registerPasskey } from "./passkey.mjs";
@@ -279,6 +280,12 @@ export function createThresholdBrowserStore(factory = globalThis.indexedDB) {
     },
     async unlock(device, credentials) {
       return (await devices.prepareUnlock(device))(credentials);
+    },
+    async prepareShare({ vaultId, deviceId }, verifiedRecipient, senderKey) {
+      const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
+      if (!row?.protectedShare || !row.publicShare) throw Error("No installed share to distribute");
+      return prepareThresholdDeviceShare({ vaultId, deviceId, credentialId: row.credentialId,
+        epoch: row.epoch, publicShare: row.publicShare }, row.protectedShare, verifiedRecipient, senderKey);
     },
     async prepareUnlock({ vaultId, deviceId }) {
       const row = await run(factory, "readonly", table => table.get(keyFor(vaultId, deviceId)));
