@@ -43,7 +43,7 @@ export async function protectThresholdShareWithPrf(binding, raw, salt, prf) {
   return { version, salt: bytesToHex(salt), wrapped: await grant(raw, prf, purpose) };
 }
 
-export async function unlockThresholdSession(binding, saved, credentials) {
+export async function withUnlockedThresholdShare(binding, saved, credentials, consume) {
   const purpose = context(binding);
   if (saved?.version !== version || typeof saved.salt !== "string" || !/^[a-f0-9]{64}$/.test(saved.salt)) {
     throw Error("Invalid protected threshold share");
@@ -61,8 +61,14 @@ export async function unlockThresholdSession(binding, saved, credentials) {
   } finally {
     prf.fill(0);
   }
-  try { return startThresholdSession(transient); }
-  finally { transient.fill(0); }
+  const raw = Uint8Array.from(transient);
+  transient.fill(0);
+  try { return await consume(raw); }
+  finally { raw.fill(0); }
+}
+
+export function unlockThresholdSession(binding, saved, credentials) {
+  return withUnlockedThresholdShare(binding, saved, credentials, startThresholdSession);
 }
 
 export function startThresholdSession(raw) {

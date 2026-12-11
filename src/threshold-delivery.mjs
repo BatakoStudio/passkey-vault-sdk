@@ -73,16 +73,22 @@ export async function createThresholdReceiverWithPrf(binding, salt, prf) {
   } finally { raw?.fill(0); }
 }
 
-export async function sealThresholdDelivery({ vaultId, deviceId, epoch, recipientPublic }, share, senderKey) {
-  if (!hex(share, 32) || !senderKey?.privateKey || !senderKey?.publicKey) throw Error("Invalid delivery sender or share");
+export async function sealThresholdDelivery(fields, share, senderKey) {
+  if (!hex(share, 32)) throw Error("Invalid delivery share");
   const raw = hexToBytes(share);
-  try {
-    const newPublicShare = bytesToHex(p256.getPublicKey(raw, false));
-    const fields = { vaultId, deviceId, epoch, recipientPublic, newPublicShare };
-    const recipientPublicKey = await suite.kem.deserializePublicKey(point(recipientPublic));
-    const { enc, ct } = await suite.seal({ recipientPublicKey, senderKey, info }, raw, envelopeContext(fields));
-    return { ...fields, enc: bytesToHex(bytes(enc)), ct: bytesToHex(bytes(ct)) };
-  } finally { raw.fill(0); }
+  try { return await sealThresholdDeliveryBytes(fields, raw, senderKey); }
+  finally { raw.fill(0); }
+}
+
+export async function sealThresholdDeliveryBytes({ vaultId, deviceId, epoch, recipientPublic }, raw, senderKey) {
+  if (!(raw instanceof Uint8Array) || raw.length !== 32 || !senderKey?.privateKey || !senderKey?.publicKey) {
+    throw Error("Invalid delivery sender or share");
+  }
+  const newPublicShare = bytesToHex(p256.getPublicKey(raw, false));
+  const fields = { vaultId, deviceId, epoch, recipientPublic, newPublicShare };
+  const recipientPublicKey = await suite.kem.deserializePublicKey(point(recipientPublic));
+  const { enc, ct } = await suite.seal({ recipientPublicKey, senderKey, info }, raw, envelopeContext(fields));
+  return { ...fields, enc: bytesToHex(bytes(enc)), ct: bytesToHex(bytes(ct)) };
 }
 
 export function openThresholdDelivery(binding, receiver, envelope, pinnedSender, credentials) {
