@@ -1,5 +1,7 @@
 # Passkey Vault SDK
 
+> 今後の開発は [tsuifuda/sdk](https://github.com/tsuifuda/sdk) に移転しました。このリポジトリには旧スタンドアローン版とリリース履歴を残しています。既存の [npm版 0.1.0](https://www.npmjs.com/package/@batakostudio/passkey-vault-sdk/v/0.1.0) は変更ありません。
+
 [English](README.md) · 日本語
 
 Passkey Vault SDKは、既存のアプリで守りたい項目を暗号化して保存し、権限のある人が確認したいときだけ中身を読めるようにするライブラリです。

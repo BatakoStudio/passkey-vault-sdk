@@ -1,5 +1,7 @@
 # Passkey Vault SDK
 
+> Active development has moved to [tsuifuda/sdk](https://github.com/tsuifuda/sdk). This repository preserves the standalone SDK and its release history. The existing [npm release 0.1.0](https://www.npmjs.com/package/@batakostudio/passkey-vault-sdk/v/0.1.0) is unchanged.
+
 English · [日本語](https://github.com/BatakoStudio/passkey-vault-sdk/blob/main/README.ja.md)
 
 Passkey Vault SDK lets you keep selected fields in an existing app encrypted until an authorized person needs to read them.
